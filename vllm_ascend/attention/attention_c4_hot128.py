@@ -35,22 +35,29 @@ C4_DEFAULT_OP_LIB = (
     "quant_flash_attn_c4_hot128/build/qfa_c4_hot128_ext.so"
 )
 
+C4_DEFAULT_V3_LIB = (
+    "/mnt/sfs_turbo/work/q1_zwj_hot128/ops-transformer/attention/"
+    "quant_flash_attn_c4_hot128_v3_cube/build/qfa_c4_v3_ext.so"
+)
 _C4_OP_LOADED = False
+_C4_V3_LOADED = False
 
 
 def ensure_c4_op_loaded() -> None:
-    global _C4_OP_LOADED
-    if _C4_OP_LOADED:
-        return
-    lib_path = os.environ.get("QFA_C4_HOT128_SO", C4_DEFAULT_OP_LIB)
-    if not os.path.exists(lib_path):
-        raise RuntimeError(
-            f"QFA C4 Hot128 custom op library not found at {lib_path}. "
-            "Set QFA_C4_HOT128_SO or build ops-transformer/attention/quant_flash_attn_c4_hot128."
-        )
-    torch.ops.load_library(lib_path)
-    _C4_OP_LOADED = True
-    logger.info("Loaded QFA C4 Hot128 custom op library: %s", lib_path)
+    global _C4_OP_LOADED, _C4_V3_LOADED
+    if not _C4_OP_LOADED:
+        lib_path = os.environ.get("QFA_C4_HOT128_SO", C4_DEFAULT_OP_LIB)
+        if not os.path.exists(lib_path):
+            raise RuntimeError(f"QFA C4 Hot128 custom op library not found at {lib_path}.")
+        torch.ops.load_library(lib_path)
+        _C4_OP_LOADED = True
+        logger.info("Loaded QFA C4 Hot128 v2 op library: %s", lib_path)
+    if not _C4_V3_LOADED:
+        v3_path = os.environ.get("QFA_C4_V3_SO", C4_DEFAULT_V3_LIB)
+        if os.path.exists(v3_path):
+            torch.ops.load_library(v3_path)
+            _C4_V3_LOADED = True
+            logger.info("Loaded QFA C4 Hot128 v3 (Native MXFP4 MM1 + 4-in-1 Fused) op library: %s", v3_path)
 
 
 def c4_packet_section_sizes(
@@ -383,26 +390,8 @@ class AscendC4Hot128AttentionBackendImpl(AscendAttentionBackendImpl):
             if cur_k is not None:
                 cur_k = torch.matmul(cur_k, self.qk_hadamard)
 
-        # 3. Quantize K & V to MXFP4 and scatter into paged C4 cold cache
+        # 3. Prepare hot ring tensors & step lengths upfront so 4-in-1 fused kernel can commit Hot128 safely
         k_cache, v_cache, k_scale_cache, v_scale_cache = kv_cache[0], kv_cache[1], kv_cache[2], kv_cache[3]
-        if is_owner and cur_k is not None and cur_v is not None:
-            k_fp4, k_scale = self._quant_mxfp4(cur_k)
-            v_fp4, v_scale = self._quant_mxfp4(cur_v)
-            slot_mapping = attn_metadata.slot_mapping[:num_tokens]
-            torch.ops.qfa_c4_hot128.scatter_pa_kv(
-                k_fp4,
-                k_scale,
-                v_fp4,
-                v_scale,
-                k_cache,
-                k_scale_cache,
-                v_cache,
-                v_scale_cache,
-                slot_mapping,
-            )
-            notify_kv_cache_written()
-
-        # 4. Prepare hot ring tensors (or empty tensors when hot_window == 0 / dummy run)
         owner = self
         if self.kv_sharing_target_layer_name is not None:
             owner = self.vllm_config.compilation_config.static_forward_context[self.kv_sharing_target_layer_name].impl
@@ -421,13 +410,6 @@ class AscendC4Hot128AttentionBackendImpl(AscendAttentionBackendImpl):
         else:
             hot_banks = hot_banks_in[:batch_size]
 
-        cur_k_arg = cur_k if cur_k is not None else q.new_empty((0, self.num_kv_heads, self.head_size))
-        cur_v_arg = cur_v if cur_v is not None else q.new_empty((0, self.num_kv_heads, self.head_size))
-
-        sink_key = self._c4_sink_key(layer)
-        if sink_key is not None and os.environ.get("C4_DISABLE_SINK") == "1":
-            sink_key = None
-
         max_query_len = getattr(attn_metadata, "max_query_len", None)
         if not max_query_len:
             q_lens = getattr(attn_metadata, "query_lens", None)
@@ -435,13 +417,46 @@ class AscendC4Hot128AttentionBackendImpl(AscendAttentionBackendImpl):
         max_seqlen_q = int(max_query_len)
         sliding_window = int(self.sliding_window) if self.sliding_window is not None else -1
 
-        # Determine whether split-reduce folds sink internally (num_splits > 1) or we call qfa_sink_apply_triton
+        # 4. v3 4-in-1 Fused Quant(K,V) + Scatter + Commit-Hot128 (or 3-in-1 + post-commit when q_len > hot_cap - hot_window)
+        hot_committed = False
+        if is_owner and cur_k is not None and cur_v is not None:
+            slot_mapping = attn_metadata.slot_mapping[:num_tokens]
+            if _C4_V3_LOADED and self.c4_scale_alg == 0:
+                if hot_window > 0 and max_seqlen_q <= (self.c4_hot_ring_cap - hot_window):
+                    torch.ops.qfa_c4_v3.quant_scatter_commit_c4(
+                        cur_k, cur_v, k_cache, k_scale_cache, v_cache, v_scale_cache,
+                        slot_mapping, hot_k, hot_v, hot_pos, hot_banks,
+                        cu_seqlens_q, seqused_kv, hot_window,
+                    )
+                    hot_committed = True
+                else:
+                    torch.ops.qfa_c4_v3.quant_scatter_c4(
+                        cur_k, cur_v, k_cache, k_scale_cache, v_cache, v_scale_cache,
+                        slot_mapping,
+                    )
+            else:
+                k_fp4, k_scale = self._quant_mxfp4(cur_k)
+                v_fp4, v_scale = self._quant_mxfp4(cur_v)
+                torch.ops.qfa_c4_hot128.scatter_pa_kv(
+                    k_fp4, k_scale, v_fp4, v_scale,
+                    k_cache, k_scale_cache, v_cache, v_scale_cache, slot_mapping,
+                )
+            notify_kv_cache_written()
+
+        cur_k_arg = cur_k if cur_k is not None else q.new_empty((0, self.num_kv_heads, self.head_size))
+        cur_v_arg = cur_v if cur_v is not None else q.new_empty((0, self.num_kv_heads, self.head_size))
+
+        sink_key = self._c4_sink_key(layer)
+        if sink_key is not None and os.environ.get("C4_DISABLE_SINK") == "1":
+            sink_key = None
+
         G = self.num_heads // self.num_kv_heads
         is_decode_merged = max_seqlen_q > 0 and (G * max_seqlen_q <= 64)
         base_units = batch_size * self.num_kv_heads
         num_splits = max(1, min(32, 32 // base_units)) if is_decode_merged else 1
 
-        attn_out, lse = torch.ops.qfa_c4_hot128.attention_bf16(
+        attn_op = torch.ops.qfa_c4_v3.attention_fp4_mm1 if _C4_V3_LOADED else torch.ops.qfa_c4_hot128.attention_bf16
+        attn_out, lse = attn_op(
             q,
             k_cache,
             k_scale_cache,
@@ -466,18 +481,11 @@ class AscendC4Hot128AttentionBackendImpl(AscendAttentionBackendImpl):
             self.c4_prefill_cur_hot,
         )
 
-        # 5. Commit current chunk tail into Hot128 history ring AFTER attention (hot128-fixed128 design!)
-        if is_owner and hot_window > 0 and cur_k is not None and cur_v is not None:
+        # 5. Post-attention commit only needed for large prefill chunks (q_len > hot_cap - hot_window)
+        if is_owner and (not hot_committed) and hot_window > 0 and cur_k is not None and cur_v is not None:
             torch.ops.qfa_c4_hot128.commit_hot128(
-                cur_k,
-                cur_v,
-                hot_k,
-                hot_v,
-                hot_pos,
-                hot_banks,
-                cu_seqlens_q,
-                seqused_kv,
-                hot_window,
+                cur_k, cur_v, hot_k, hot_v, hot_pos, hot_banks,
+                cu_seqlens_q, seqused_kv, hot_window,
             )
 
         # 6. Fold Q1 learned-key sink when num_splits == 1 (unsplit Prefill / large-batch Decode)
