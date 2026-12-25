@@ -379,6 +379,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # Shallow copies for different KV groups retain this shared dictionary.
     qfa_shared_metadata_cache: dict = field(default_factory=dict)
 
+    # C4 Hot128 per-request ring bank indices [num_reqs] int32 on device.
+    c4_hot_banks: torch.Tensor | None = None
+
     # Padding size for graph capture, -1 means not in graph mode.
     graph_pad_size: int = -1
 

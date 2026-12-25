@@ -187,9 +187,9 @@ class AscendAttentionBackend(AttentionBackend):
         # common block size). Keep 128 for those layers.
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+            from vllm_ascend.utils import is_c4_mxfp_kv_quant, is_c8_mxfp_kv_quant
 
-            if is_c8_mxfp_kv_quant(vllm_config):
+            if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
                 return [512, 128]
         return [128]
 
@@ -272,6 +272,7 @@ class AscendMetadata:
     # views. During capture, the first layer records their derivation and
     # later layers reuse those tensors; replay refreshes them once.
     qfa_shared_metadata_cache: dict | None = None
+    c4_hot_banks: torch.Tensor | None = None
     pcp_local_num_input_tokens: int | None = None
 
 
@@ -476,6 +477,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=common_attn_metadata.causal,
             model_runner_type=self.model_config.runner_type,
             qfa_shared_metadata_cache=qfa_shared_cache,
+            c4_hot_banks=common_attn_metadata.c4_hot_banks,
             **backend_metadata,
         )
         if self.pcp_enabled:
@@ -627,11 +629,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
+            from vllm_ascend.utils import is_c4_mxfp_kv_quant, is_c8_mxfp_kv_quant
 
-            # MXFP8 is switched on by --kv-cache-dtype itself, so it must
+            # MXFP8/MXFP4 are switched on by --kv-cache-dtype itself, so they must
             # not be gated by the recipe-derived C8 flag.
-            if not self.enable_c8_quant and not is_c8_mxfp_kv_quant(self.vllm_config):
+            if (
+                not self.enable_c8_quant
+                and not is_c8_mxfp_kv_quant(self.vllm_config)
+                and not is_c4_mxfp_kv_quant(self.vllm_config)
+            ):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
                     "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "

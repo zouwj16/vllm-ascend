@@ -99,6 +99,9 @@ class AscendModelState(DefaultModelState):
         super().remove_request(req_id)
         if self._offload_request_states is not None:
             self._offload_request_states.remove_request(req_id)
+        c4_pool = getattr(self, "_c4_hot_ring_pool", None)
+        if c4_pool is not None:
+            c4_pool.release_finished((req_id,))
 
     def _get_engram_device_inputs(self, input_batch: AscendInputBatch) -> dict[str, torch.Tensor]:
         """Device request coordinates for upstream NgramHashState."""
@@ -284,6 +287,17 @@ class AscendModelState(DefaultModelState):
         build_metadata: Callable[..., Any] = build_attn_metadata
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+        c4_hot_banks = None
+        c4_pool = getattr(self, "_c4_hot_ring_pool", None)
+        if c4_pool is not None:
+            c4_hot_banks = c4_pool.prepare_step(
+                req_ids=input_batch.req_ids,
+                idx_mapping_np=getattr(input_batch, "idx_mapping_np", None),
+                num_reqs=num_actual_reqs,
+                num_reqs_padded=num_reqs,
+                num_computed_tokens_np=getattr(input_batch, "num_computed_tokens_np", None),
+                is_dummy=bool(getattr(input_batch, "is_dummy", False) or for_capture),
+            )
         self.attn_metadata = build_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -317,6 +331,7 @@ class AscendModelState(DefaultModelState):
             req_topk_buffer_active=pool_active.cpu[:num_reqs] if pool_active is not None else None,
             copy_sfa_restore_tails=restore_copy_sfa_tails,
             draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
+            c4_hot_banks=c4_hot_banks,
         )
         if restore_copy_sfa_tails:
             manager = get_sparse_kv_offload_manager()

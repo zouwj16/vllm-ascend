@@ -31,11 +31,13 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     counts are needed only when constructing or validating the actual groups.
     """
     cache = getattr(cfg, "cache_config", None)
-    if getattr(cache, "cache_dtype", None) != "mxfp8":
+    cache_dtype = getattr(cache, "cache_dtype", None)
+    if cache_dtype not in ("mxfp8", "mxfp4"):
         return False
+    mx_dtype = torch.uint8 if cache_dtype == "mxfp4" else torch.float8_e4m3fn
     if not specs or any(type(s) not in (FullAttentionSpec, SlidingWindowSpec) for s in specs):
         return False
-    full = {s for s in specs if type(s) is FullAttentionSpec and s.dtype == torch.float8_e4m3fn}
+    full = {s for s in specs if type(s) is FullAttentionSpec and s.dtype == mx_dtype}
     swa = {s for s in specs if type(s) is SlidingWindowSpec}
     dense = {s for s in specs if type(s) is FullAttentionSpec and s.dtype == torch.bfloat16}
     if len(full) != 1 or len(swa) != 1 or len(dense) != 1 or set(specs) != full | swa | dense:
@@ -44,8 +46,10 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
     if window.dtype != mx.dtype or (window.sliding_window or 0) <= 0:
         return False
     extra = getattr(cfg, "additional_config", None) or {}
-    # Only the neutral-scale packet layout is supported for cross-group reuse.
-    if extra.get("c8_full_mx_scale_alg") != 1 or extra.get("c8_swa_mx_scale_alg") != 1:
+    # C8 requires neutral-scale layout; C4 stores dynamic V scales per token so cross-group reuse is always safe.
+    if cache_dtype == "mxfp8" and (
+        extra.get("c8_full_mx_scale_alg") != 1 or extra.get("c8_swa_mx_scale_alg") != 1
+    ):
         return False
     # V2 routes indexer caches and KV layer sharding to separate allocators.
     model = getattr(cfg, "model_config", None)
@@ -79,20 +83,29 @@ def can_share_mixed_attention(cfg: "VllmConfig", specs: Sequence[KVCacheSpec]) -
         return False
 
     # Lazy import: the MXFP backend loads torch_npu and attention plugins.
-    from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
+    if cache_dtype == "mxfp4":
+        from vllm_ascend.attention.attention_c4_hot128 import c4_cache_spec
 
-    try:
-        expected = mxfp_cache_spec(bf)
-    except ValueError:
-        return False
+        try:
+            expected = c4_cache_spec(bf)
+        except ValueError:
+            return False
+    else:
+        from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec
+
+        try:
+            expected = mxfp_cache_spec(bf)
+        except ValueError:
+            return False
     return mx.page_size_bytes == window.page_size_bytes == expected.page_size_bytes
 
 
 def group_mixed_attention(cfg: "VllmConfig", specs: Mapping[str, KVCacheSpec]) -> list[KVCacheGroupSpec] | None:
-    """Share full block IDs across formats and balance SWA over the MXFP8 slots."""
+    """Share full block IDs across formats and balance SWA over the MXFP slots."""
     if not can_share_mixed_attention(cfg, list(specs.values())):
         return None
-    full = {n: s for n, s in specs.items() if type(s) is FullAttentionSpec and s.dtype == torch.float8_e4m3fn}
+    mx_dtype = torch.uint8 if getattr(cfg.cache_config, "cache_dtype", None) == "mxfp4" else torch.float8_e4m3fn
+    full = {n: s for n, s in specs.items() if type(s) is FullAttentionSpec and s.dtype == mx_dtype}
     slots = len(full)
     # The scheduler uses the first full spec as its representative.
     full.update((n, s) for n, s in specs.items() if s.dtype == torch.bfloat16)
@@ -155,7 +168,8 @@ def plan_mixed_attention(cfg: "VllmConfig", groups: Sequence[KVCacheGroupSpec], 
         return None
     if not can_share_mixed_attention(cfg, [*specs.values(), *(g.kv_cache_spec for g in groups[1:])]):
         return None
-    mx = [n for n, s in specs.items() if s.dtype == torch.float8_e4m3fn]
+    mx_dtype = torch.uint8 if getattr(cfg.cache_config, "cache_dtype", None) == "mxfp4" else torch.float8_e4m3fn
+    mx = [n for n, s in specs.items() if s.dtype == mx_dtype]
     dense = [n for n, s in specs.items() if s.dtype == torch.bfloat16]
     names = [n for g in groups for n in g.layer_names]
     if len(set(names)) != len(names) or any(not 0 < len(g.layer_names) <= len(mx) for g in groups[1:]):

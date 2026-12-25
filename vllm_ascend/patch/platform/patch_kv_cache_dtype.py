@@ -70,6 +70,7 @@ _CACHE_DTYPE_WITH_ASCEND = typing.Literal[
     "nvfp4_4over6",
     "int8",
     "mxfp8",
+    "mxfp4",
 ]
 
 
@@ -97,8 +98,14 @@ def _apply_kv_cache_dtype_int8_patch() -> None:
     rebuilds even though ``__pydantic_complete__`` is already True).
     """
     # Idempotency: if int8 is already accepted, nothing to do.
+    import torch
+    from vllm.utils import torch_utils as _torch_utils
+
+    _torch_utils.STR_DTYPE_TO_TORCH_DTYPE.setdefault("mxfp8", torch.float8_e4m3fn)
+    _torch_utils.STR_DTYPE_TO_TORCH_DTYPE.setdefault("mxfp4", torch.uint8)
+
     existing_args = getattr(_ORIG_CACHE_DTYPE, "__args__", ())
-    if "int8" in existing_args and "mxfp8" in existing_args:
+    if "int8" in existing_args and "mxfp8" in existing_args and "mxfp4" in existing_args:
         return
 
     _cache_mod.CacheDType = _CACHE_DTYPE_WITH_ASCEND

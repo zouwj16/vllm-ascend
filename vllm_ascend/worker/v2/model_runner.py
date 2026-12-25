@@ -60,6 +60,10 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_mask,
     set_mc2_tokens_capacity,
 )
+from vllm_ascend.attention.attention_c4_hot128 import (
+    AscendC4Hot128AttentionBackendImpl,
+    C4Hot128RingPool,
+)
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
@@ -94,6 +98,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.utils import (
+    is_c4_mxfp_kv_quant,
     is_c8_mxfp_kv_quant,
     is_deepseek_v41,
     lmhead_tp_enable,
@@ -488,6 +493,8 @@ class NPUModelRunner(GPUModelRunner):
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
                     module.prepare_ring_compressor(self.max_num_tokens, self.device)
+        if is_c4_mxfp_kv_quant(self.vllm_config):
+            self._init_c4_hot_ring_pool()
         prepare_v41_source_rope(self)
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.
@@ -561,6 +568,34 @@ class NPUModelRunner(GPUModelRunner):
                 self._c8_mxfp_v_scale_caches.append((value_scale, value_scale_cache, kernel_blocks_per_page))
                 fill_mxfp_v_scale_cache(value_scale, value_scale_cache)
 
+    def _init_c4_hot_ring_pool(self) -> None:
+        hot_window = int(getattr(self.ascend_config, "c4_hot_window", 128))
+        hot_cap = int(getattr(self.ascend_config, "c4_hot_ring_cap", 256))
+        context = self.vllm_config.compilation_config.static_forward_context
+        c4_layers = [
+            layer
+            for layer in context.values()
+            if isinstance(getattr(layer, "impl", None), AscendC4Hot128AttentionBackendImpl)
+            and getattr(layer.impl, "kv_sharing_target_layer_name", None) is None
+        ]
+        if not c4_layers or hot_window <= 0:
+            self.model_state._c4_hot_ring_pool = None
+            return
+        pool = C4Hot128RingPool(
+            num_layers=len(c4_layers),
+            max_reqs=self.max_num_reqs,
+            hot_cap=hot_cap,
+            num_kv_heads=c4_layers[0].num_kv_heads,
+            head_dim=c4_layers[0].head_size,
+            device=self.device,
+        )
+        for slot, layer in enumerate(c4_layers):
+            hk, hv, hp = pool.layer_views(slot)
+            layer.impl._c4_hot_k = hk
+            layer.impl._c4_hot_v = hv
+            layer.impl._c4_hot_pos = hp
+        self.model_state._c4_hot_ring_pool = pool
+
     def shutdown(self) -> None:
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
@@ -571,6 +606,8 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
+        if hasattr(self, "model_state") and hasattr(self.model_state, "_c4_hot_ring_pool"):
+            self.model_state._c4_hot_ring_pool = None
         super().shutdown()
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:

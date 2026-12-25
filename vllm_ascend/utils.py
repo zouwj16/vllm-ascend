@@ -1444,6 +1444,7 @@ def has_layer_idx(model_instance: torch.nn.Module) -> bool:
 # C8_MXFP (FP8 KV + E8M0 scales) on Ascend A5 uses 512-token kernel blocks for
 # the QFA path (the QFA D=256 requirement doc allows block sizes 512/1024).
 A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512
+A5_C4_MXFP_KV_CACHE_BLOCK_SIZE = 512
 
 # Dense-kernel minimum for upstream alignment, not the final M3 cache block.
 MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
@@ -1452,6 +1453,7 @@ MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
 # flavors. The ModelSlim checkpoint recipe (fa_v.scale weights) is loaded when
 # present; it is not the switch.
 C8_MXFP_KV_CACHE_DTYPE = "mxfp8"
+C4_MXFP_KV_CACHE_DTYPE = "mxfp4"
 
 
 def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
@@ -1459,6 +1461,11 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+
+def is_c4_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return cache_config is not None and cache_config.cache_dtype == C4_MXFP_KV_CACHE_DTYPE
 
 
 def is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
@@ -1506,11 +1513,13 @@ def refresh_block_size(vllm_config):
 
     # Hybrid page padding is handled by the upstream cache planner. C8 only
     # constrains the scheduler block to contain whole 512-token kernel blocks.
-    if is_c8_mxfp_kv_quant(vllm_config):
-        kernel_size = A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
+    if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
+        kernel_size = (
+            A5_C4_MXFP_KV_CACHE_BLOCK_SIZE if is_c4_mxfp_kv_quant(vllm_config) else A5_C8_MXFP_KV_CACHE_BLOCK_SIZE
+        )
         if cache_config.block_size % kernel_size:
             if getattr(cache_config, "user_specified_block_size", False):
-                raise ValueError(f"C8_MXFP requires --block-size to be a multiple of {kernel_size}.")
+                raise ValueError(f"MXFP KV cache requires --block-size to be a multiple of {kernel_size}.")
             cache_config.block_size = kernel_size
         return
 

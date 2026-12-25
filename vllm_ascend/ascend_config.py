@@ -594,8 +594,18 @@ class AscendConfig:
     c8_swa_mx_scale_alg: Literal[0, 1] = 0
     # Fixed orthogonal post-RoPE rotation before C8 Q/K quantization; V is unchanged.
     c8_qk_rotation: Literal["none", "hadamard"] = "none"
-    # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8 layers.
+    # Subtract calibrated <model>/kv_center/<layer>.pt offsets on Full C8/C4 layers.
     enable_kv_center: bool = False
+    # C4 (MXFP4 cold + Hot128 BF16 ring) KV cache controls (--kv-cache-dtype mxfp4).
+    c4_hot_window: int = 128
+    c4_hot_ring_cap: int = 256
+    c4_compute_mode: Literal["bf16", "fp8", "mxfp4"] = "bf16"
+    c4_prefill_cur_hot: bool = True
+    c4_skip_swa: bool = False
+    c4_qk_rotation: Literal["none", "hadamard"] | None = None
+    c4_kv_center_swa: bool = True
+    c4_mx_scale_alg: Literal[0, 1] = 0
+    c4_v_dynamic_mxfp4: bool = True
     enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     enable_dsa_cp: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
@@ -728,18 +738,28 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
-        if self.c8_qk_rotation == "hadamard":
+        if self.c8_qk_rotation == "hadamard" or self.c4_qk_rotation == "hadamard":
             # Keep torch lazy during platform discovery.
             import torch
 
-            if vc.cache_config.cache_dtype != "mxfp8" or vc.model_config.dtype != torch.bfloat16:
-                raise ValueError("c8_qk_rotation=hadamard requires C8 mxfp8 and bfloat16.")
+            if vc.cache_config.cache_dtype not in ("mxfp8", "mxfp4") or vc.model_config.dtype != torch.bfloat16:
+                raise ValueError("qk_rotation=hadamard requires mxfp8/mxfp4 and bfloat16.")
         if self.c8_full_mx_scale_alg is not None and vc.cache_config.cache_dtype != "mxfp8":
             raise ValueError("c8_full_mx_scale_alg requires mxfp8.")
         if self.c8_swa_mx_scale_alg == 1 and vc.cache_config.cache_dtype != "mxfp8":
             raise ValueError("c8_swa_mx_scale_alg=1 requires C8 mxfp8.")
-        if self.enable_kv_center and vc.cache_config.cache_dtype != "mxfp8":
-            raise ValueError("enable_kv_center requires C8 mxfp8.")
+        if self.enable_kv_center and vc.cache_config.cache_dtype not in ("mxfp8", "mxfp4"):
+            raise ValueError("enable_kv_center requires mxfp8 or mxfp4.")
+        if vc.cache_config.cache_dtype == "mxfp4":
+            if self.c4_hot_window < 0:
+                raise ValueError("c4_hot_window must be >= 0.")
+            if self.c4_hot_window > 0 and (
+                self.c4_hot_ring_cap < self.c4_hot_window
+                or (self.c4_hot_ring_cap & (self.c4_hot_ring_cap - 1)) != 0
+            ):
+                raise ValueError("c4_hot_ring_cap must be a power of 2 >= c4_hot_window.")
+            if self.c4_skip_swa:
+                self._apply_c4_skip_swa_layers(vc)
         engram_config = getattr(vc, "engram_config", None)
         if (
             engram_config is not None
@@ -1078,6 +1098,52 @@ class AscendConfig:
                 "Sparse KV offload does not support packed SFA main caches (C8 or TQ4). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
+
+    @staticmethod
+    def _apply_c4_skip_swa_layers(vllm_config: VllmConfig) -> None:
+        """Append all sliding-window layer indices to kv_cache_dtype_skip_layers."""
+        model_cfg = getattr(vllm_config, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_text_config", None) or getattr(model_cfg, "hf_config", None)
+        if hf_cfg is None:
+            return
+        num_layers = getattr(hf_cfg, "num_hidden_layers", None)
+        if not isinstance(num_layers, int) or num_layers <= 0:
+            return
+        swa_ids: list[str] = []
+        if getattr(hf_cfg, "use_hybrid_layers", False) and hasattr(hf_cfg, "hybrid_layers_types_block"):
+            first = list(getattr(hf_cfg, "first_layers_types", []) or [])
+            last = list(getattr(hf_cfg, "last_layers_types", []) or [])
+            block = list(getattr(hf_cfg, "hybrid_layers_types_block", []) or [])
+            n_blk = int(
+                getattr(hf_cfg, "num_hybrid_layers_block", None)
+                or getattr(hf_cfg, "num_hybrid_layers_types_block", 0)
+                or 0
+            )
+            n_first = len(first)
+            n_hyb = len(block) * n_blk
+            for idx in range(num_layers):
+                if idx < n_first:
+                    lt = first[idx]
+                elif idx < n_first + n_hyb:
+                    lt = block[(idx - n_first) % len(block)]
+                else:
+                    lt = last[idx - n_first - n_hyb]
+                if lt != "full_attention":
+                    swa_ids.append(str(idx))
+        elif hasattr(hf_cfg, "layer_types") and hf_cfg.layer_types:
+            for idx, lt in enumerate(hf_cfg.layer_types):
+                if lt != "full_attention":
+                    swa_ids.append(str(idx))
+        if not swa_ids:
+            return
+        skip = list(dict.fromkeys(str(x) for x in (vllm_config.cache_config.kv_cache_dtype_skip_layers or [])))
+        known = set(skip)
+        skip.extend(x for x in swa_ids if x not in known)
+        vllm_config.cache_config.kv_cache_dtype_skip_layers = skip
+        logger.info_once(
+            "[c4] c4_skip_swa=True: keeping %d sliding-window layers out of C4 (BF16).",
+            len(swa_ids),
+        )
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:

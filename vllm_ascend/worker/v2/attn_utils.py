@@ -59,6 +59,12 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.attention.attention_c4_hot128 import (
+    AscendC4Hot128AttentionBackendImpl,
+    c4_cache_spec,
+    c4_cache_views_for_spec,
+    is_c4_cache_spec,
+)
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     is_mxfp_cache_spec,
@@ -107,6 +113,7 @@ from vllm_ascend.utils import (
     enable_sfa,
     enable_sfa_dcp_replicated_indexer,
     get_kv_cache_tensor_layers,
+    is_c4_mxfp_kv_quant,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
     kv_cache_spec_uses_packed_sfa_main_cache,
@@ -342,6 +349,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # cache (Invalid_Argument_Tensor_Dtype in ScatterPaKvCache).
         if is_c8_mxfp_kv_quant(vllm_config) and is_mxfp_cache_spec(spec):
             spec = mxfp_cache_spec(spec)
+        elif is_c4_mxfp_kv_quant(vllm_config) and is_c4_cache_spec(spec):
+            spec = c4_cache_spec(spec)
         kv_cache_spec[layer_name] = spec
         if isinstance(spec, AttentionSpec) and getattr(attn_module, "align_kv_cache_with_mamba", True):
             attention_layer_names.append(layer_name)
@@ -416,6 +425,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    c4_hot_banks: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -545,6 +555,7 @@ def build_attn_metadata(
             copy_sfa_draft_index=copy_sfa_draft_index,
             copy_sfa_restore_tails=copy_sfa_restore_tails,
             qfa_shared_metadata_cache=qfa_shared_metadata_cache,
+            c4_hot_banks=c4_hot_banks,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             **common_attn_metadata_extra_kwargs,
@@ -1000,14 +1011,16 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     c8_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp8" and (
         additional.get("c8_full_mx_scale_alg") in (0, 1)
     )
-    if not c8_packets and getattr(text_config, "model_type", None) != "gemma4_text":
+    c4_packets = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "mxfp4"
+    mx_packets = c8_packets or c4_packets
+    if not mx_packets and getattr(text_config, "model_type", None) != "gemma4_text":
         return False
-    if not c8_packets and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
+    if not mx_packets and vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
     specs = tuple(specs)
     if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
         return False
-    mixed_attention_pool = c8_packets and can_share_mixed_attention(vllm_config, specs)
+    mixed_attention_pool = mx_packets and can_share_mixed_attention(vllm_config, specs)
     if vllm_config.kv_transfer_config is not None and not mixed_attention_pool:
         return False
     parallel_config = vllm_config.parallel_config
@@ -1016,6 +1029,22 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
+    if c4_packets:
+        if not mixed_attention_pool and len({spec.page_size_bytes for spec in specs}) != 1:
+            return False
+        if not all(
+            spec.dtype in (torch.uint8, torch.bfloat16)
+            and spec.head_size == spec.head_size_v
+            and spec.tokens_per_state == 1
+            and spec.num_head_slots is None
+            and (is_c4_cache_spec(spec) or spec.state_content_bytes is None)
+            for spec in specs
+        ):
+            return False
+        context = vllm_config.compilation_config.static_forward_context
+        return any(
+            isinstance(getattr(layer, "impl", None), AscendC4Hot128AttentionBackendImpl) for layer in context.values()
+        )
     if c8_packets:
         if not mixed_attention_pool and len({spec.page_size_bytes for spec in specs}) != 1:
             return False
@@ -1088,7 +1117,7 @@ def allocate_shared_attention_kv_cache(
                 raise ValueError(f"Invalid shared attention KV cache descriptor for {name}.")
             regions[name] = (start, layer_size)
     backing = allocate(backing_size)
-    if any(is_mxfp_cache_spec(spec) for spec in specs.values()):
+    if any(is_mxfp_cache_spec(spec) or is_c4_cache_spec(spec) for spec in specs.values()):
         # All formats, including the BF16 draft, must stay inside the same
         # physical page. Splitting the pool into global K/V halves would
         # alias a QFA packet belonging to another live block ID.
@@ -1418,7 +1447,7 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif is_mxfp_cache_spec(example_spec):
+        elif is_mxfp_cache_spec(example_spec) or is_c4_cache_spec(example_spec):
             # Full and SWA QFA caches both store K/V and scales in one packet.
             for layer_name in shared_names:
                 layer_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
@@ -1430,7 +1459,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1634,6 +1663,16 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(
+                    raw_cache,
+                    kv_cache_spec,
+                    kernel_block_size,
+                )
+                continue
+            if is_c4_cache_spec(kv_cache_spec):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("C4_MXFP requires one combined raw allocation per layer.")
+                kv_caches[layer_name] = c4_cache_views_for_spec(
                     raw_cache,
                     kv_cache_spec,
                     kernel_block_size,

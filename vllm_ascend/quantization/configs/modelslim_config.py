@@ -44,6 +44,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
+    C4_MXFP_KV_CACHE_DTYPE,
     C8_MXFP_KV_CACHE_DTYPE,
     calc_split_factor,
 )
@@ -65,6 +66,7 @@ _MOE_WEIGHT_LOADER_NAME_MAP = {
 _MXFP_C8_KV_CACHE_TYPE = "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL"
 _MXFP_C8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 _MXFP_C8_LAYER_QUANT_TYPES = ("QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",)
+_MXFP_C4_LAYER_QUANT_TYPES = ("QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL",)
 # FAKQuant parameters that MXFP8 has no home for: K and Q are quantized
 # dynamically at runtime, so their checkpoint scales have no parameter to land
 # on. Without these AutoWeightsLoader rejects the checkpoint outright.
@@ -468,13 +470,13 @@ class AscendModelSlimConfig(QuantizationConfig):
                 "--kv-cache-dtype is not 'mxfp8'; the recipe is not enabled. "
                 "Pass --kv-cache-dtype mxfp8 to serve with C8-MXFP."
             )
-        if self.enable_mxfp_c8_quant and self.enable_fa_quant:
-            # A checkpoint can carry fa_quant_type alongside an MXFP8 KV
+        if (self.enable_mxfp_c8_quant or self.enable_mxfp_c4_quant) and self.enable_fa_quant:
+            # A checkpoint can carry fa_quant_type alongside an MXFP KV
             # recipe; FAKQuant would win every shared dispatch and rename
             # fa_v.scale into an MLA submodule this dense model does not
             # have, silently dropping the scale. Stand FAKQuant down.
             logger.warning_once(
-                "[quantization] fa_quant_type=%s is declared alongside an MXFP8 KV cache; ignoring FAKQuant.",
+                "[quantization] fa_quant_type=%s is declared alongside an MXFP KV cache; ignoring FAKQuant.",
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
@@ -487,12 +489,11 @@ class AscendModelSlimConfig(QuantizationConfig):
                     ".v_proj.kv_cache_offset": ".attn.v_cache_offset",
                 }
             )
-        if self.enable_mxfp_c8_quant:
-            # MXFP C8 quantizes K dynamically, but V uses the static E8M0
-            # per-channel scale stored in the ModelSlim checkpoint
-            # (fa_v.scale, reusing FAKQuant's key for a different recipe).
+        if self.enable_mxfp_c8_quant or self.enable_mxfp_c4_quant:
+            # MXFP C8/C4 ModelSlim checkpoints carry fa_v.scale alongside
+            # dynamic K/V quantization; map it to .attn.v_cache_scale and drop
+            # unused legacy FAKQuant suffixes.
             suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
-            # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
         if self.enable_fa_quant:
@@ -741,6 +742,14 @@ class AscendModelSlimConfig(QuantizationConfig):
                 logger.debug(
                     "Select AscendKVCacheMethod(C8-MXFP) for %s (layer=%s)", prefix, "AttentionLayerBase[C8-MXFP]"
                 )
+            elif self.enable_mxfp_c4_quant and self._is_c4_mxfp_attention_layer(layer, runtime_prefix):
+                logger.info_once("[quantization] C4 MXFP4 + Hot128 BF16 KV cache enabled (--kv-cache-dtype mxfp4).")
+                from ..methods.kv_cache.mxfp_c4 import AscendC4MXFPKVCacheAttentionMethod
+
+                scheme = AscendC4MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+                logger.debug(
+                    "Select AscendKVCacheMethod(C4-MXFP) for %s (layer=%s)", prefix, "AttentionLayerBase[C4-MXFP]"
+                )
             else:
                 # Unquantized attention layer
                 return None
@@ -818,6 +827,16 @@ class AscendModelSlimConfig(QuantizationConfig):
             and str(getattr(layer, "kv_cache_dtype", "")).startswith("mxfp8")
         )
 
+    @staticmethod
+    def _is_c4_mxfp_attention_layer(layer: torch.nn.Module, prefix: str) -> bool:
+        from vllm.model_executor.layers.attention import Attention
+
+        return (
+            isinstance(layer, Attention)
+            and "mtp_model_layer" not in prefix
+            and str(getattr(layer, "kv_cache_dtype", "")).startswith("mxfp4")
+        )
+
     @property
     def enable_mxfp_c8_quant(self) -> bool:
         """C8-MXFP is enabled with ``--kv-cache-dtype mxfp8``.
@@ -831,6 +850,20 @@ class AscendModelSlimConfig(QuantizationConfig):
         if vllm_config is None:
             return False
         return vllm_config.cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+    @property
+    def enable_mxfp_c4_quant(self) -> bool:
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
+        return vllm_config.cache_config.cache_dtype == C4_MXFP_KV_CACHE_DTYPE
+
+    @property
+    def _has_mxfp_c4_recipe(self) -> bool:
+        return any(
+            key.endswith(_MXFP_C8_LAYER_QUANT_TYPE_SUFFIX) and value in _MXFP_C4_LAYER_QUANT_TYPES
+            for key, value in self.quant_description.items()
+        )
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:
@@ -847,13 +880,9 @@ class AscendModelSlimConfig(QuantizationConfig):
     @property
     def _ignore_unexpected_suffixes(self) -> tuple[str, ...]:
         base = QuantizationConfig._ignore_unexpected_suffixes
-        if self.enable_mxfp_c8_quant:
-            # FAKQuant parameters that MXFP8 has no home for: K and Q are
-            # quantized dynamically at runtime, so their checkpoint scales
-            # have no parameter to land on. Without these AutoWeightsLoader
-            # rejects the checkpoint outright.
+        if self.enable_mxfp_c8_quant or self.enable_mxfp_c4_quant:
             return (*base, *_MXFP_C8_UNUSED_FA_SUFFIXES)
-        if self._has_mxfp_c8_recipe and not self.enable_fa_quant:
+        if (self._has_mxfp_c8_recipe or self._has_mxfp_c4_recipe) and not self.enable_fa_quant:
             # The checkpoint carries the MXFP8 KV recipe but the serve does
             # not enable it (no --kv-cache-dtype mxfp8): the static V-cache
             # scale (fa_v.scale, FAKQuant's key reused by the MXFP recipe)
